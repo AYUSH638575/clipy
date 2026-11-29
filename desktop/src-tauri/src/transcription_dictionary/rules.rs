@@ -172,9 +172,18 @@ fn split_token(segment: usize, raw: &str) -> Token {
     }
 }
 
+/// One word of a spelling to look for.
+struct PatternToken {
+    /// Lowercased, compared with the transcript word's core.
+    core: String,
+    /// The spelling's word ends in "'s" ("McDonald's", "Let's"): the
+    /// transcript word must too, and the "'s" is part of the replacement.
+    possessive: bool,
+}
+
 /// One spelling to look for and the word it becomes.
 struct Pattern<'a> {
-    tokens: Vec<String>,
+    tokens: Vec<PatternToken>,
     replacement: &'a str,
 }
 
@@ -182,14 +191,19 @@ struct Pattern<'a> {
 /// whose own words carry punctuation inside the letters ("node.js") still
 /// works, since the core keeps inner punctuation; one with punctuation at the
 /// edges ("C++") is skipped, because its core ("c") would match every "c".
-fn pattern_tokens(value: &str) -> Option<Vec<String>> {
+/// A trailing "'s" is not edge punctuation: "McDonald's" matches
+/// "mcdonald's" (with either apostrophe) and not "mcdonald".
+fn pattern_tokens(value: &str) -> Option<Vec<PatternToken>> {
     let mut tokens = Vec::new();
     for raw in value.split_whitespace() {
         let token = split_token(0, raw);
-        if !token.lead.is_empty() || !token.trail.is_empty() || !token.possessive.is_empty() {
+        if !token.lead.is_empty() || !token.trail.is_empty() {
             return None;
         }
-        tokens.push(token.core.to_lowercase());
+        tokens.push(PatternToken {
+            core: token.core.to_lowercase(),
+            possessive: !token.possessive.is_empty(),
+        });
     }
     (!tokens.is_empty()).then_some(tokens)
 }
@@ -205,7 +219,7 @@ pub fn correct(segments: &[&str], entries: &[Entry]) -> Option<Vec<Group>> {
         for spelling in std::iter::once(&entry.word).chain(entry.sounds_like.iter()) {
             if let Some(tokens) = pattern_tokens(spelling) {
                 by_first
-                    .entry(tokens[0].clone())
+                    .entry(tokens[0].core.clone())
                     .or_default()
                     .push(Pattern {
                         tokens,
@@ -214,9 +228,13 @@ pub fn correct(segments: &[&str], entries: &[Entry]) -> Option<Vec<Group>> {
             }
         }
     }
-    // Longest first, so "code wright" wins over a shorter "code".
+    // Longest first, so "code wright" wins over a shorter "code"; then the
+    // spelling with more "'s" words, so "Let's" wins over "Let" on "let's".
     for patterns in by_first.values_mut() {
-        patterns.sort_by_key(|p| std::cmp::Reverse(p.tokens.len()));
+        patterns.sort_by_key(|p| {
+            let possessives = p.tokens.iter().filter(|t| t.possessive).count();
+            std::cmp::Reverse((p.tokens.len(), possessives))
+        });
     }
 
     let mut tokens: Vec<Token> = Vec::new();
@@ -239,13 +257,20 @@ pub fn correct(segments: &[&str], entries: &[Entry]) -> Option<Vec<Group>> {
             patterns.iter().find(|p| {
                 let n = p.tokens.len();
                 i + n <= tokens.len()
-                    && p.tokens.iter().zip(&lower[i..i + n]).all(|(a, b)| a == b)
-                    // Only the last word of a match may carry a possessive
-                    // or punctuation inside the run ("code, wright" is not
+                    && p.tokens.iter().enumerate().all(|(k, pt)| {
+                        let t = &tokens[i + k];
+                        lower[i + k] == pt.core
+                            // A spelling's "'s" must be there; otherwise only
+                            // the last word of a match may carry one.
+                            && if pt.possessive {
+                                !t.possessive.is_empty()
+                            } else {
+                                k == n - 1 || t.possessive.is_empty()
+                            }
+                    })
+                    // No punctuation inside the run ("code, wright" is not
                     // "code wright").
-                    && tokens[i..i + n - 1]
-                        .iter()
-                        .all(|t| t.possessive.is_empty() && t.trail.is_empty())
+                    && tokens[i..i + n - 1].iter().all(|t| t.trail.is_empty())
                     && tokens[i + 1..i + n].iter().all(|t| t.lead.is_empty())
             })
         });
@@ -261,9 +286,15 @@ pub fn correct(segments: &[&str], entries: &[Entry]) -> Option<Vec<Group>> {
         let n = pattern.tokens.len();
         let first = &tokens[i];
         let last = &tokens[i + n - 1];
+        // A spelling ending in "'s" already has it in the replacement.
+        let possessive = if pattern.tokens[n - 1].possessive {
+            ""
+        } else {
+            last.possessive.as_str()
+        };
         let replacement = format!(
             "{}{}{}{}",
-            first.lead, pattern.replacement, last.possessive, last.trail
+            first.lead, pattern.replacement, possessive, last.trail
         );
         let original: Vec<String> = tokens[i..i + n]
             .iter()
@@ -461,6 +492,37 @@ mod tests {
         let entries = [entry("Node.js", &[])];
         let groups = correct(&[seg("use node.js here")], &entries).unwrap();
         assert_eq!(texts(&groups), vec!["use Node.js here"]);
+    }
+
+    #[test]
+    fn words_spelled_with_apostrophe_s_are_patterns() {
+        // The word itself: its casing is fixed, with either apostrophe.
+        let entries = [entry("Let's Encrypt", &[]), entry("McDonald's", &[])];
+        let groups = correct(
+            &[seg("renew the let's encrypt cert"), seg("at mcdonald’s.")],
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(
+            texts(&groups),
+            vec!["renew the Let's Encrypt cert", "at McDonald's."]
+        );
+        // Without the "'s" it is a different word.
+        assert_eq!(correct(&[seg("old mcdonald had")], &entries), None);
+    }
+
+    #[test]
+    fn sounds_like_spelled_with_apostrophe_s_applies() {
+        let entries = [entry("McDonald's", &["mick donald's"])];
+        let groups = correct(&[seg("lunch at mick donald's")], &entries).unwrap();
+        assert_eq!(texts(&groups), vec!["lunch at McDonald's"]);
+    }
+
+    #[test]
+    fn apostrophe_s_spelling_wins_over_the_bare_word() {
+        let entries = [entry("Let", &[]), entry("Let's", &[])];
+        let groups = correct(&[seg("let's go, let it be")], &entries).unwrap();
+        assert_eq!(texts(&groups), vec!["Let's go, Let it be"]);
     }
 
     #[test]
